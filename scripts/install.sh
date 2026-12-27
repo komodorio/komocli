@@ -1,42 +1,50 @@
 #!/bin/bash
+# Installs the latest komocli release to /usr/local/bin, after checking the
+# binary against the release's published SHA-256 checksums.
+set -euo pipefail
 
-get_os() {
-    case "$OSTYPE" in
-        linux*)   echo "linux";;
-        darwin*)  echo "darwin";;
-        win*)     echo "windows";;
-        *)        echo "unknown";;
-    esac
-}
-get_arch() {
-    arch1=$(uname -m)
-    if [[ "$arch1" == "x86_64" ]]; then
-        arch1="amd64"
-    fi
-    echo $arch1
-}
+REPO="komodorio/komocli"
 
-get_download_url() {
-    curl -s https://api.github.com/repos/komodorio/komocli/releases/latest \
-    | curl -s https://api.github.com/repos/komodorio/komocli/releases/latest | grep -o "https://.*${os}_${arch}"
-}
+case "$OSTYPE" in
+    linux*)  os="linux";;
+    darwin*) os="darwin";;
+    *)       echo "Unsupported OS: $OSTYPE" >&2; exit 1;;
+esac
+arch=$(uname -m)
+case "$arch" in
+    x86_64)        arch="amd64";;
+    aarch64|arm64) arch="arm64";;
+esac
 
-get_version() {
-    curl -s https://api.github.com/repos/komodorio/komocli/releases/latest | jq -r '.name'
-}
+# The release tag is the version (e.g. 0.0.13); /releases/latest redirects to it.
+version=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")
+version=${version##*/}
+binary="komocli_${version}_${os}_${arch}"
+base="https://github.com/$REPO/releases/download/$version"
+# macOS binaries are re-signed and notarized after the build, so they have
+# their own checksum file.
+if [[ "$os" == "darwin" ]]; then sums="komocli_checksums_mac.txt"; else sums="komocli_${version}_checksums.txt"; fi
 
-os=$(get_os)
-arch=$(get_arch)
-download_url=$(get_download_url)
-version=$(get_version)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
 
-echo $os
-echo $arch
-echo $download_url
-echo "Downloading komocli package..."
-curl -LO "$download_url"
+echo "Downloading $binary ($version)..."
+curl -fsSL -o "$tmp/$binary" "$base/$binary"
+curl -fsSL -o "$tmp/checksums.txt" "$base/$sums"
+
+expected=$(awk -v f="$binary" '$2 == f { print $1 }' "$tmp/checksums.txt")
+if command -v sha256sum >/dev/null; then
+    actual=$(sha256sum "$tmp/$binary" | awk '{ print $1 }')
+else
+    actual=$(shasum -a 256 "$tmp/$binary" | awk '{ print $1 }')
+fi
+if [[ -z "$expected" || "$expected" != "$actual" ]]; then
+    echo "Checksum verification failed for $binary (expected '${expected:-none}', got '$actual'). Not installing." >&2
+    exit 1
+fi
+echo "Checksum OK."
 
 echo "Installing komocli..."
-sudo mv "komocli_${version}_${os}_${arch}" /usr/local/bin/komocli
-chmod +x /usr/local/bin/komocli
+chmod +x "$tmp/$binary"
+sudo mv "$tmp/$binary" /usr/local/bin/komocli
 echo "komocli installation completed!"
